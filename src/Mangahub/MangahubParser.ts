@@ -9,8 +9,6 @@ import {
 } from '@paperback/types'
 
 import { decode as decodeHTMLEntity } from 'html-entities'
-import * as cheerio from 'cheerio'
-import { CheerioAPI } from 'cheerio'
 
 const MH_CDN_THUMBS_DOMAIN = 'https://thumb.mghcdn.com'
 const MH_DOMAIN = 'https://mangahub.io'
@@ -166,20 +164,29 @@ export const parseHomeSections = (data: any, sectionCallback: (section: HomeSect
     }
 }
 
-export const parseHomeHtml = ($: CheerioAPI, sectionCallback: (section: HomeSection) => void): void => {
+const readAttribute = (attributes: string, name: string): string => {
+    const pattern = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i')
+    const match = pattern.exec(attributes)
+    return match?.[1] ?? match?.[2] ?? match?.[3] ?? ''
+}
+
+export const parseHomeHtml = (html: string, sectionCallback: (section: HomeSection) => void): void => {
     const mangaItems: PartialSourceManga[] = []
     const seen = new Set<string>()
+    const anchorPattern = /<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi
+    let anchor: RegExpExecArray | null
 
-    for (const anchor of $('a[href*="/manga/"]').toArray()) {
-        const href = $(anchor).attr('href') ?? ''
+    while ((anchor = anchorPattern.exec(html)) !== null) {
+        const href = readAttribute(anchor[1] ?? '', 'href')
         const mangaId = /(?:^|\/)manga\/([^/?#]+)/.exec(href)?.[1]
         if (!mangaId || seen.has(mangaId)) continue
 
-        const imageElement = $('img', anchor).first()
-        const title = (imageElement.attr('alt') || $(anchor).attr('title') || $(anchor).text()).trim()
+        const imageAttributes = /<img\b([^>]*)>/i.exec(anchor[2] ?? '')?.[1] ?? ''
+        const title = (readAttribute(imageAttributes, 'alt') || readAttribute(anchor[1] ?? '', 'title') ||
+            (anchor[2] ?? '').replace(/<[^>]*>/g, '')).trim()
         if (!title || /^#\d/.test(title)) continue
 
-        const imagePath = imageElement.attr('data-src') || imageElement.attr('src') || ''
+        const imagePath = readAttribute(imageAttributes, 'data-src') || readAttribute(imageAttributes, 'src')
         const image = imagePath.startsWith('//') ? `https:${imagePath}`
             : /^https?:\/\//.test(imagePath) ? imagePath
                 : imagePath.startsWith('/') ? `${MH_DOMAIN}${imagePath}`

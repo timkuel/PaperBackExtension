@@ -10,7 +10,7 @@ When CDN discovery fails, the extension requests GraphQL `chapter.pages` and dec
 
 The site can change again, and this MangaHub version has not yet been tested inside the iOS app. CDN discovery assumes contiguous page numbers; an incorrectly missing tail page can still make a chapter appear shorter. The local tests cover CDN discovery, decryption, and both paths in the built 0.8 bundle.
 
-For Discover, MangaHub sometimes denies its GraphQL endpoint with HTTP 403 and a non-JSON message. Version 3.2.3 falls back to the site's homepage for a basic manga list. If the website is also blocked, the extension asks for Paperback's Cloudflare bypass instead of showing a JSON parse exception.
+For Discover, MangaHub sometimes denies its GraphQL endpoint with HTTP 403 and a non-JSON message. Version 3.2.4 falls back to the site's homepage for a basic manga list. The fallback uses no Cheerio runtime code, which was introduced in 3.2.3 and may have prevented Paperback 0.8 from loading the extension. If the website is also blocked, the extension asks for Paperback's Cloudflare bypass instead of showing a JSON parse exception.
 
 ## Build
 

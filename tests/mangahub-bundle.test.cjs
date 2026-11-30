@@ -1,7 +1,13 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { createCipheriv } = require('node:crypto')
+const fs = require('node:fs')
 const path = require('node:path')
+
+test('built MangaHub source does not include Cheerio runtime code', () => {
+    const bundlePath = path.join(__dirname, '..', 'bundles', '0.8', 'Mangahub', 'source.js')
+    assert.doesNotMatch(fs.readFileSync(bundlePath, 'utf8'), /node_modules\/cheerio\//)
+})
 
 const payload = JSON.stringify({ p: 'series/chapter/', i: ['1.jpg', '2.jpg'] })
 const encryptPages = (keyId, keyBytes, iv) => {

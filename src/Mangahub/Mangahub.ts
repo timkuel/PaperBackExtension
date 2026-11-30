@@ -19,7 +19,6 @@ import {
     SearchResultsProviding,
     HomePageSectionsProviding
 } from '@paperback/types'
-import * as cheerio from 'cheerio'
 
 import {
     parseChapters,
@@ -45,7 +44,7 @@ const CHAPTER_CACHE_TTL_MS = 60000
 const CHAPTER_CACHE_LIMIT = 16
 
 export const MangahubInfo: SourceInfo = {
-    version: '3.2.3',
+    version: '3.2.4',
     name: 'Mangahub',
     icon: 'icon.png',
     author: 'Netsky',
@@ -470,7 +469,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         try {
             const siteResponse = await this.requestManager.schedule(App.createRequest({ url: `${MH_DOMAIN}/`, method: 'GET' }), 1)
             if (siteResponse.status >= 400) throw new Error(`HTTP ${siteResponse.status}`)
-            parseHomeHtml(cheerio.load(siteResponse.data as string), sectionCallback)
+            parseHomeHtml(siteResponse.data as string, sectionCallback)
         } catch (error) {
             throw new Error(`MangaHub Discover is unavailable (API: ${apiProblem}; website: ${error}). Open MangaHub in Paperback's Cloudflare bypass, then try again.`)
         }

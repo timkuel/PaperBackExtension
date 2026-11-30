@@ -19,12 +19,14 @@ import {
     SearchResultsProviding,
     HomePageSectionsProviding
 } from '@paperback/types'
+import * as cheerio from 'cheerio'
 
 import {
     parseChapters,
     parseMangaDetails,
     parseViewMore,
     parseHomeSections,
+    parseHomeHtml,
     parseSearch
 } from './MangahubParser'
 import {
@@ -43,7 +45,7 @@ const CHAPTER_CACHE_TTL_MS = 60000
 const CHAPTER_CACHE_LIMIT = 16
 
 export const MangahubInfo: SourceInfo = {
-    version: '3.2.2',
+    version: '3.2.3',
     name: 'Mangahub',
     icon: 'icon.png',
     author: 'Netsky',
@@ -448,13 +450,29 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
             }`
             }
         })
-        const response = await this.requestManager.schedule(request, 1)
+        let apiProblem = ''
+        try {
+            const response = await this.requestManager.schedule(request, 1)
+            if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
+            const data = JSON.parse(response.data as string)
+            if (data.errors?.length) throw new Error(data.errors.map((error: { message?: string }) => error.message ?? '').join(' '))
+            if (!Array.isArray(data.data?.popular?.rows) || !Array.isArray(data.data?.latest_popular) ||
+                !Array.isArray(data.data?.latest) || !Array.isArray(data.data?.new?.rows) ||
+                !Array.isArray(data.data?.completed?.rows)) {
+                throw new Error('incomplete homepage data')
+            }
+            parseHomeSections(data, sectionCallback)
+            return
+        } catch (error) {
+            apiProblem = String(error)
+        }
 
         try {
-            const data = JSON.parse(response.data as string)
-            parseHomeSections(data, sectionCallback)
-        } catch (e) {
-            throw new Error(`${e}`)
+            const siteResponse = await this.requestManager.schedule(App.createRequest({ url: `${MH_DOMAIN}/`, method: 'GET' }), 1)
+            if (siteResponse.status >= 400) throw new Error(`HTTP ${siteResponse.status}`)
+            parseHomeHtml(cheerio.load(siteResponse.data as string), sectionCallback)
+        } catch (error) {
+            throw new Error(`MangaHub Discover is unavailable (API: ${apiProblem}; website: ${error}). Open MangaHub in Paperback's Cloudflare bypass, then try again.`)
         }
     }
 

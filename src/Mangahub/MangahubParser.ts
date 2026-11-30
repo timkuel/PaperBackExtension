@@ -10,8 +10,10 @@ import {
 
 import { decode as decodeHTMLEntity } from 'html-entities'
 import * as cheerio from 'cheerio'
+import { CheerioAPI } from 'cheerio'
 
 const MH_CDN_THUMBS_DOMAIN = 'https://thumb.mghcdn.com'
+const MH_DOMAIN = 'https://mangahub.io'
 
 export const parseMangaDetails = (data: any, mangaId: string): SourceManga => {
     const titles: string[] = []
@@ -162,6 +164,46 @@ export const parseHomeSections = (data: any, sectionCallback: (section: HomeSect
         section.section.items = mangaItemsArray
         sectionCallback(section.section)
     }
+}
+
+export const parseHomeHtml = ($: CheerioAPI, sectionCallback: (section: HomeSection) => void): void => {
+    const mangaItems: PartialSourceManga[] = []
+    const seen = new Set<string>()
+
+    for (const anchor of $('a[href*="/manga/"]').toArray()) {
+        const href = $(anchor).attr('href') ?? ''
+        const mangaId = /(?:^|\/)manga\/([^/?#]+)/.exec(href)?.[1]
+        if (!mangaId || seen.has(mangaId)) continue
+
+        const imageElement = $('img', anchor).first()
+        const title = (imageElement.attr('alt') || $(anchor).attr('title') || $(anchor).text()).trim()
+        if (!title || /^#\d/.test(title)) continue
+
+        const imagePath = imageElement.attr('data-src') || imageElement.attr('src') || ''
+        const image = imagePath.startsWith('//') ? `https:${imagePath}`
+            : /^https?:\/\//.test(imagePath) ? imagePath
+                : imagePath.startsWith('/') ? `${MH_DOMAIN}${imagePath}`
+                    : imagePath ? `${MH_CDN_THUMBS_DOMAIN}/${imagePath}` : '*'
+
+        seen.add(mangaId)
+        mangaItems.push(App.createPartialSourceManga({
+            image,
+            title: decodeHTMLEntity(title),
+            mangaId,
+            subtitle: ''
+        }))
+        if (mangaItems.length >= 30) break
+    }
+
+    if (!mangaItems.length) throw new Error('MangaHub homepage contains no manga entries')
+    const section = App.createHomeSection({
+        id: 'web_home',
+        title: 'MangaHub',
+        containsMoreItems: false,
+        type: HomeSectionType.singleRowNormal
+    })
+    section.items = mangaItems
+    sectionCallback(section)
 }
 
 export const parseViewMore = (homepageSectionId: string, data: any): PartialSourceManga[] => {

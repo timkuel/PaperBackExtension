@@ -39,6 +39,11 @@ test('includes a page zero when the chapter uses zero-based numbering', async ()
     assert.ok(pages[0].endsWith('/0.png'))
 })
 
+test('discovers AVIF pages supported by the current 0.8 source', async () => {
+    const pages = await discoverCdnPages('series', 3, fixtureProbe(['/series/3/1.avif']))
+    assert.deepEqual(pages, ['https://imgx.mghcdn.com/series/3/1.avif'])
+})
+
 test('rejects gaps and inconclusive probes so GraphQL can recover the full chapter', async () => {
     await assert.rejects(
         discoverCdnPages('series', 2, fixtureProbe(['/series/2/1.jpg', '/series/2/3.jpg'])),

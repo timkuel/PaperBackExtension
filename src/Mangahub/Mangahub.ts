@@ -25,7 +25,6 @@ import {
     parseMangaDetails,
     parseViewMore,
     parseHomeSections,
-    parseHomeHtml,
     parseSearch
 } from './MangahubParser'
 import {
@@ -38,13 +37,13 @@ import {
 import { CdnProbeResult, discoverCdnPages } from './MangahubCdn'
 
 const MH_DOMAIN = 'https://mangahub.io'
-const MH_API_DOMAIN = 'https://api.mghcdn.com/graphql'
+const MH_API_DOMAIN = `${MH_DOMAIN}/graphql`
 const CHAPTER_CRYPTO_URL = `${MH_DOMAIN}/api/chapter-crypto`
 const CHAPTER_CACHE_TTL_MS = 60000
 const CHAPTER_CACHE_LIMIT = 16
 
 export const MangahubInfo: SourceInfo = {
-    version: '3.2.4',
+    version: '3.2.5',
     name: 'Mangahub',
     icon: 'icon.png',
     author: 'Netsky',
@@ -63,16 +62,15 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         requestTimeout: 15000,
         interceptor: {
             interceptRequest: async (request: Request): Promise<Request> => {
-                const apiRequest = request.url.startsWith(MH_API_DOMAIN)
+                const apiRequest = request.url.startsWith(MH_API_DOMAIN) || request.url.startsWith(CHAPTER_CRYPTO_URL)
+                const mhubAccess = await this.getMhubAccess()
                 request.headers = {
                     ...(request.headers ?? {}),
-                    'Referer': `${MH_DOMAIN}/`,
+                    'Referer': request.headers?.['Referer'] ?? `${MH_DOMAIN}/`,
+                    'Origin': MH_DOMAIN,
                     'User-Agent': await this.requestManager.getDefaultUserAgent(),
                     ...(request.url.startsWith(CHAPTER_CRYPTO_URL) ? { 'Accept': 'application/json' } : {}),
-                    ...(apiRequest ? {
-                        'Origin': MH_DOMAIN,
-                        'x-mhub-access': await this.getMhubAccess()
-                    } : {})
+                    ...(apiRequest && mhubAccess ? { 'x-mhub-access': mhubAccess } : {})
                 }
                 return request
             },
@@ -100,7 +98,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
     })
 
     stateManager = App.createSourceStateManager()
-    chapterCryptoKey: ChapterCryptoKey | null = null
+    chapterCryptoKeys = new Map<string, ChapterCryptoKey>()
     mangaSlugs = new Map<string, string>()
     chapterPagesCache = new Map<string, { pages: string[], expiresAt: number }>()
     pendingChapters = new Map<string, Promise<string[]>>()
@@ -108,8 +106,32 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
     getMhubAccess = async (): Promise<string> => {
         const cookie = this.requestManager.cookieStore?.getAllCookies().find(cookie => cookie.name === 'mhub_access')
         if (cookie?.value) return cookie.value
-        const stored = (await this.stateManager.retrieve('mhub_key')) ?? ''
-        return /^mhub_access=([^;]+)/.exec(stored)?.[1] ?? stored
+        const stored = await this.stateManager.retrieve('mhub_key')
+        if (typeof stored !== 'string' || !stored) return ''
+        return /mhub_access=([^;]+)/.exec(stored)?.[1] ?? stored
+    }
+
+    parseGraphqlResponse(response: Response, label: string): any {
+        const body = typeof response.data === 'string' ? response.data : ''
+        if (response.status === 403 || response.status === 503 || /<title>Just a moment|cf-chl-/i.test(body)) {
+            throw new Error(`${label}: MangaHub requires Cloudflare bypass. Open MangaHub with the cloud icon in Paperback.`)
+        }
+        if (response.status === 429) throw new Error(`${label}: MangaHub API rate limit reached. Try again later.`)
+        if (response.status >= 400) throw new Error(`${label}: MangaHub returned HTTP ${response.status}`)
+        let data: any
+        try { data = typeof response.data === 'string' ? JSON.parse(body) : response.data } catch {
+            throw new Error(`${label}: MangaHub returned invalid JSON`)
+        }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw new Error(`${label}: MangaHub returned an invalid response`)
+        }
+        if (Array.isArray(data.errors) && data.errors.length) {
+            const message = data.errors.map((error: { message?: string } | string) =>
+                typeof error === 'string' ? error : error.message ?? '').join(' ')
+            throw new Error(`${label}: ${message || 'MangaHub API error'}`)
+        }
+        if (!data.data) throw new Error(`${label}: MangaHub returned no data`)
+        return data
     }
 
     getMangaShareUrl(mangaId: string): string { return `${MH_DOMAIN}/manga/${mangaId}` }
@@ -124,7 +146,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
             },
             data: {
                 query: `query {
-                    manga(x: m01, slug: "${mangaId}") {
+                    manga(x: m01, slug: ${JSON.stringify(mangaId)}) {
                         title
                         mainSlug
                         alternativeTitle
@@ -142,12 +164,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         })
 
         const response = await this.requestManager.schedule(request, 1)
-        let data
-        try {
-            data = JSON.parse(response.data as string)
-        } catch (e) {
-            throw new Error(`${e}`)
-        }
+        const data = this.parseGraphqlResponse(response, 'Manga details')
 
         if (!data.data?.manga) throw new Error(`Failed to parse manga property from data object mangaId:${mangaId}`)
         await this.rememberMainSlug(mangaId, data.data.manga.mainSlug)
@@ -164,7 +181,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
             },
             data: {
                 query: `query {
-                    manga(x: m01, slug: "${mangaId}") {
+                    manga(x: m01, slug: ${JSON.stringify(mangaId)}) {
                         title
                         mainSlug
                         chapters {
@@ -179,13 +196,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         })
 
         const response = await this.requestManager.schedule(request, 1)
-
-        let data
-        try {
-            data = JSON.parse(response.data as string)
-        } catch (e) {
-            throw new Error(`${e}`)
-        }
+        const data = this.parseGraphqlResponse(response, 'Chapters')
 
         if (!data.data?.manga) throw new Error(`Failed to parse manga property from data object mangaId:${mangaId}`)
         if (data.data.manga.chapters?.length == 0) throw new Error(`Failed to parse chapters property from manga object mangaId:${mangaId}`)
@@ -210,13 +221,11 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
                 data: { query: `query { manga(x: m01, slug: ${JSON.stringify(mangaId)}) { mainSlug } }` }
             })
             const response = await this.requestManager.schedule(request, 1)
-            if (response.status < 400) {
-                const data = JSON.parse(response.data as string)
-                const mainSlug = data.data?.manga?.mainSlug
-                if (typeof mainSlug === 'string' && mainSlug) {
-                    await this.rememberMainSlug(mangaId, mainSlug)
-                    return mainSlug
-                }
+            const data = this.parseGraphqlResponse(response, 'Manga slug')
+            const mainSlug = data.data?.manga?.mainSlug
+            if (typeof mainSlug === 'string' && mainSlug) {
+                await this.rememberMainSlug(mangaId, mainSlug)
+                return mainSlug
             }
         } catch {
             // A missing slug must not prevent probing a chapter by its manga ID.
@@ -224,31 +233,36 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         try { return decodeURIComponent(mangaId) } catch { return mangaId }
     }
 
-    async getChapterCryptoKey(forceRefresh = false): Promise<ChapterCryptoKey> {
-        if (!forceRefresh && this.chapterCryptoKey && this.chapterCryptoKey.expiresAt > Date.now() + 30000) {
-            return this.chapterCryptoKey
+    async getChapterCryptoKey(keyId: string, forceRefresh = false): Promise<ChapterCryptoKey> {
+        const cached = this.chapterCryptoKeys.get(keyId)
+        if (!forceRefresh && cached && cached.expiresAt > Date.now() + 30000) {
+            return cached
         }
+        const access = await this.getMhubAccess()
         const request = App.createRequest({
             url: CHAPTER_CRYPTO_URL,
-            method: 'GET'
+            method: 'GET',
+            headers: access ? { 'Cookie': `mhub_access=${access};` } : {}
         })
         const response = await this.requestManager.schedule(request, 1)
         if (response.status >= 400) {
             throw new Error(`MangaHub chapter key request returned HTTP ${response.status}. Open MangaHub in Paperback's Cloudflare bypass and try again.`)
         }
-        let data: { keyId?: string, key?: string, expiresAt?: number }
+        let data: { keyId?: string, key?: string, keys?: Record<string, string>, expiresAt?: number }
         try {
             data = JSON.parse(response.data as string)
         } catch {
             throw new Error('MangaHub returned an invalid chapter key response')
         }
-        if (!data.keyId || !data.key) throw new Error('MangaHub chapter decryption key is unavailable')
+        if (!data || typeof data !== 'object') throw new Error('MangaHub returned an invalid chapter key response')
+        const encodedKey = data.keys?.[keyId] ?? (data.key && (!data.keyId || data.keyId === keyId) ? data.key : undefined)
+        if (!encodedKey) throw new Error(`MangaHub chapter decryption key ${keyId} is unavailable`)
         const key: ChapterCryptoKey = {
-            keyId: data.keyId,
-            keyBytes: base64UrlToBytes(data.key),
+            keyId,
+            keyBytes: base64UrlToBytes(encodedKey),
             expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 300000
         }
-        this.chapterCryptoKey = key
+        this.chapterCryptoKeys.set(keyId, key)
         return key
     }
 
@@ -310,17 +324,20 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         }
     }
 
-    async loadGraphqlChapterPages(mangaId: string, chapterId: string, number: number): Promise<string[]> {
+    async loadGraphqlChapterPages(mangaId: string, chapterId: string, number: number, retried = false): Promise<string[]> {
+        if (!(await this.getMhubAccess())) await this.refreshAPIKey(mangaId, chapterId)
+        const access = await this.getMhubAccess()
         const request = App.createRequest({
             url: MH_API_DOMAIN,
             method: 'POST',
             headers: {
                 'Accept': 'application/json',
-                'Content-Type': 'application/json'
+                'Content-Type': 'application/json',
+                ...(access ? { 'Cookie': `mhub_access=${access};` } : {})
             },
             data: {
                 query: `query {
-                    chapter(x: m01, slug: "${mangaId}", number: ${number}) {
+                    chapter(x: m01, slug: ${JSON.stringify(mangaId)}, number: ${number}) {
                       pages
                       title
                       slug
@@ -329,6 +346,10 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
             }
         })
         const response = await this.requestManager.schedule(request, 1)
+        if (response.status === 403 || response.status === 503) {
+            throw new Error('MangaHub chapter request requires Cloudflare bypass')
+        }
+        if (response.status === 429) throw new Error('MangaHub chapter API rate limit reached')
         if (response.status >= 400) throw new Error(`MangaHub chapter request returned HTTP ${response.status}`)
 
         let data: { data?: { chapter?: { pages?: string } }, errors?: Array<{ message?: string }> }
@@ -337,11 +358,14 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         } catch {
             throw new Error('MangaHub returned an invalid chapter response')
         }
-        if (data.errors?.length) {
+        if (Array.isArray(data.errors) && data.errors.length) {
             const errorText = data.errors.map(error => error.message ?? '').join(' ')
-            if (/rate\s*limit|api\s*key|encryption unavailable/i.test(errorText)) {
+            if (/rate\s*limit|api\s*limit\s*exceeded/i.test(errorText)) {
+                throw new Error('MangaHub temporarily limited chapter access. Please try again later.')
+            }
+            if (!retried && /api\s*key|encryption unavailable|access|token/i.test(errorText)) {
                 await this.refreshAPIKey(mangaId, chapterId)
-                throw new Error('MangaHub temporarily limited chapter access. Please try again after Cloudflare bypass.')
+                return this.loadGraphqlChapterPages(mangaId, chapterId, number, true)
             }
             throw new Error(`MangaHub chapter request failed: ${errorText || 'unknown error'}`)
         }
@@ -351,9 +375,12 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         if (pagesJson.startsWith('enc:')) {
             const envelope = parseEncryptedPagesEnvelope(pagesJson)
             if (!envelope) throw new Error('MangaHub changed its chapter encryption format')
-            let key = await this.getChapterCryptoKey()
-            if (key.keyId !== envelope.keyId) key = await this.getChapterCryptoKey(true)
-            pagesJson = decryptChapterPages(pagesJson, key)
+            const key = await this.getChapterCryptoKey(envelope.keyId)
+            try {
+                pagesJson = decryptChapterPages(pagesJson, key)
+            } catch {
+                pagesJson = decryptChapterPages(pagesJson, await this.getChapterCryptoKey(envelope.keyId, true))
+            }
         }
 
         return parseChapterPages(pagesJson)
@@ -379,12 +406,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         })
 
         const response = await this.requestManager.schedule(request, 1)
-        let data
-        try {
-            data = JSON.parse(response.data as string)
-        } catch (e) {
-            throw new Error(`${e}`)
-        }
+        const data = this.parseGraphqlResponse(response, 'Search tags')
 
         if (data.data.genres?.length == 0) throw new Error('Failed to parse genres property from data object!')
 
@@ -449,30 +471,14 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
             }`
             }
         })
-        let apiProblem = ''
-        try {
-            const response = await this.requestManager.schedule(request, 1)
-            if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
-            const data = JSON.parse(response.data as string)
-            if (data.errors?.length) throw new Error(data.errors.map((error: { message?: string }) => error.message ?? '').join(' '))
-            if (!Array.isArray(data.data?.popular?.rows) || !Array.isArray(data.data?.latest_popular) ||
-                !Array.isArray(data.data?.latest) || !Array.isArray(data.data?.new?.rows) ||
-                !Array.isArray(data.data?.completed?.rows)) {
-                throw new Error('incomplete homepage data')
-            }
-            parseHomeSections(data, sectionCallback)
-            return
-        } catch (error) {
-            apiProblem = String(error)
+        const response = await this.requestManager.schedule(request, 1)
+        const data = this.parseGraphqlResponse(response, 'MangaHub Discover')
+        if (!Array.isArray(data.data?.popular?.rows) || !Array.isArray(data.data?.latest_popular) ||
+            !Array.isArray(data.data?.latest) || !Array.isArray(data.data?.new?.rows) ||
+            !Array.isArray(data.data?.completed?.rows)) {
+            throw new Error('MangaHub Discover returned incomplete sections')
         }
-
-        try {
-            const siteResponse = await this.requestManager.schedule(App.createRequest({ url: `${MH_DOMAIN}/`, method: 'GET' }), 1)
-            if (siteResponse.status >= 400) throw new Error(`HTTP ${siteResponse.status}`)
-            parseHomeHtml(siteResponse.data as string, sectionCallback)
-        } catch (error) {
-            throw new Error(`MangaHub Discover is unavailable (API: ${apiProblem}; website: ${error}). Open MangaHub in Paperback's Cloudflare bypass, then try again.`)
-        }
+        parseHomeSections(data, sectionCallback)
     }
 
     async getViewMoreItems(homepageSectionId: string, metadata: any): Promise<PagedResults> {
@@ -527,13 +533,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         })
 
         const response = await this.requestManager.schedule(request, 1)
-
-        let data
-        try {
-            data = JSON.parse(response.data as string)
-        } catch (e) {
-            throw new Error(`${e}`)
-        }
+        const data = this.parseGraphqlResponse(response, 'More MangaHub titles')
 
         const manga = parseViewMore(homepageSectionId, data)
         metadata = { offset: offset + 30 }
@@ -606,12 +606,7 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
 
         for (const req of requests) {
             promises.push(this.requestManager.schedule(req.request, 1).then((response) => {
-                let data
-                try {
-                    data = JSON.parse(response.data as string)
-                } catch (e) {
-                    throw new Error(`${e}`)
-                }
+                const data = this.parseGraphqlResponse(response, 'MangaHub search')
                 manga = manga.concat(parseSearch(data))
             }))
         }
@@ -646,31 +641,38 @@ export class Mangahub implements SearchResultsProviding, MangaProviding, Chapter
         })
     }
 
-    async refreshAPIKey(mangaId: string, chapterId: string) {
-        // Request new access token
+    async refreshAPIKey(mangaId = 'the-last-human', chapterId = '1'): Promise<void> {
+        const previousKey = await this.getMhubAccess()
+        await this.stateManager.store('mhub_key', '')
+        const cookieStore = this.requestManager.cookieStore
+        for (const cookie of cookieStore?.getAllCookies() ?? []) {
+            if (cookie.name === 'mhub_access') cookieStore?.removeCookie(cookie)
+        }
+
         const request = App.createRequest({
             url: `${MH_DOMAIN}/chapter/${encodeURIComponent(mangaId)}/chapter-${encodeURIComponent(chapterId)}?reloadKey=1`,
             method: 'GET',
             headers: {
-                'Referer': `${MH_DOMAIN}/`,
-                'User-Agent': await this.requestManager.getDefaultUserAgent()
+                'Referer': `${MH_DOMAIN}/manga/${encodeURIComponent(mangaId)}`,
+                'User-Agent': await this.requestManager.getDefaultUserAgent(),
+                ...(previousKey ? { 'Cookie': `mhub_access=${previousKey};` } : {})
             }
         })
 
         const response = await this.requestManager.schedule(request, 1)
-
-        const cookieHeaders = response.headers['Set-Cookie'] ?? response.headers['set-cookie']
-
-        let mhub_key = ''
-        if (cookieHeaders) {
-            const match = /mhub_access=([^;]+)/.exec(cookieHeaders)
-            if (match) {
-                const mhubAccess = match[1] ?? ''
-                mhub_key = mhubAccess
-            }
+        if (response.status === 403 || response.status === 503) {
+            throw new Error('MangaHub requires Cloudflare bypass before its access key can refresh')
         }
-
-        if (mhub_key) await this.stateManager.store('mhub_key', mhub_key)
+        if (response.status >= 400) throw new Error(`MangaHub access-key refresh returned HTTP ${response.status}`)
+        const headerName = Object.keys(response.headers ?? {}).find(name => name.toLowerCase() === 'set-cookie')
+        const cookieHeaders = headerName ? response.headers[headerName] : ''
+        const keyFromHeader = /mhub_access=([^;\s,]+)/.exec(String(cookieHeaders))?.[1]
+        const key = keyFromHeader || cookieStore?.getAllCookies().find(cookie => cookie.name === 'mhub_access' && cookie.value)?.value
+        if (!key) throw new Error('MangaHub did not issue an access key. Open its Cloudflare bypass in Paperback.')
+        await this.stateManager.store('mhub_key', key)
+        if (!cookieStore?.getAllCookies().some(cookie => cookie.name === 'mhub_access' && cookie.value === key)) {
+            cookieStore?.addCookie(App.createCookie({ name: 'mhub_access', value: key, domain: 'mangahub.io' }))
+        }
     }
 
 }

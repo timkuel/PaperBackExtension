@@ -6,7 +6,9 @@ const path = require('node:path')
 
 test('built MangaHub source does not include Cheerio runtime code', () => {
     const bundlePath = path.join(__dirname, '..', 'bundles', '0.8', 'Mangahub', 'source.js')
-    assert.doesNotMatch(fs.readFileSync(bundlePath, 'utf8'), /node_modules\/cheerio\//)
+    const bundle = fs.readFileSync(bundlePath, 'utf8')
+    assert.doesNotMatch(bundle, /node_modules\/cheerio\//)
+    assert.doesNotMatch(bundle, /api\.mghcdn\.com\/graphql/)
 })
 
 const payload = JSON.stringify({ p: 'series/chapter/', i: ['1.jpg', '2.jpg'] })
@@ -25,19 +27,24 @@ test('built Paperback 0.8 source fetches a chapter key and decrypts pages', asyn
     global.App = {
         createRequest: request => request,
         createChapterDetails: details => details,
-        createSourceStateManager: () => ({ retrieve: async key => key === 'slug_series' ? 'series' : '', store: async () => {} }),
+        createSourceStateManager: () => ({ retrieve: async key => key === 'slug_series' ? 'series' : key === 'mhub_key' ? 'fixture-token' : '', store: async () => {} }),
         createRequestManager: () => ({
             getDefaultUserAgent: async () => 'Paperback test',
             cookieStore: { getAllCookies: () => [] },
             schedule: async request => {
                 if (request.method === 'HEAD') return { status: 404, headers: {}, data: '' }
                 if (request.url.endsWith('/graphql')) {
+                    assert.equal(request.url, 'https://mangahub.io/graphql')
+                    assert.equal(request.headers.Cookie, 'mhub_access=fixture-token;')
                     graphqlRequests++
                     return { status: 200, data: JSON.stringify({ data: { chapter: { pages: encryptedPages } } }) }
                 }
                 if (request.url.endsWith('/api/chapter-crypto')) {
                     keyRequests++
-                    return { status: 200, data: JSON.stringify({ keyId, key: keyBytes.toString('base64url'), expiresAt: Date.now() + 300000 }) }
+                    const keyData = keyId === 'rotated-key'
+                        ? { keys: { [keyId]: keyBytes.toString('base64url') } }
+                        : { keyId, key: keyBytes.toString('base64url') }
+                    return { status: 200, data: JSON.stringify({ ...keyData, expiresAt: Date.now() + 300000 }) }
                 }
                 throw new Error(`Unexpected request: ${request.url}`)
             }
@@ -124,6 +131,7 @@ test('chapter list mainSlug is used for CDN URLs when it differs from manga ID',
                     return { status: exists ? 200 : 404, headers: exists ? { 'content-type': 'image/png' } : {}, data: '' }
                 }
                 if (request.url.endsWith('/graphql')) {
+                    assert.equal(request.url, 'https://mangahub.io/graphql')
                     graphqlRequests++
                     return { status: 200, data: JSON.stringify({ data: { manga: {
                         mainSlug: 'canonical-slug', chapters: [{ number: 4, title: 'Chapter 4', date: '2024-01-01' }]
@@ -146,9 +154,8 @@ test('chapter list mainSlug is used for CDN URLs when it differs from manga ID',
     delete global.App
 })
 
-test('Discover falls back to the website when MangaHub denies GraphQL with non-JSON text', async () => {
-    let siteBlocked = false
-    let apiStatus = 403
+test('Discover uses the current same-origin GraphQL endpoint and reports Cloudflare blocks', async () => {
+    let apiStatus = 200
     global.App = {
         createRequest: request => request,
         createHomeSection: section => section,
@@ -159,12 +166,13 @@ test('Discover falls back to the website when MangaHub denies GraphQL with non-J
             cookieStore: { getAllCookies: () => [] },
             schedule: async request => {
                 if (request.url.endsWith('/graphql')) {
-                    return { status: apiStatus, data: '{ message: "This app does not have permission" }', headers: {} }
-                }
-                if (request.url === 'https://mangahub.io/') {
-                    return siteBlocked
-                        ? { status: 403, data: '<title>Just a moment...</title>', headers: {} }
-                        : { status: 200, data: '<a href="/manga/a-series"><img data-src="//thumb.mghcdn.com/cover.jpg" alt="A Series"></a>', headers: {} }
+                    assert.equal(request.url, 'https://mangahub.io/graphql')
+                    return apiStatus === 200
+                        ? { status: 200, data: JSON.stringify({ data: {
+                            latest_popular: [], latest: [], popular: { rows: [{ id: '1', title: 'A Series', slug: 'a-series', image: 'cover.jpg' }] },
+                            new: { rows: [] }, completed: { rows: [] }
+                        } }), headers: {} }
+                        : { status: 403, data: '<title>Just a moment...</title>', headers: {} }
                 }
                 throw new Error(`Unexpected request: ${request.url}`)
             }
@@ -176,12 +184,89 @@ test('Discover falls back to the website when MangaHub denies GraphQL with non-J
     const source = new Sources.Mangahub()
     const sections = []
     await source.getHomePageSections(section => sections.push(section))
-    assert.equal(sections.length, 1)
+    assert.equal(sections.length, 5)
     assert.equal(sections[0].items[0].mangaId, 'a-series')
-    assert.equal(sections[0].items[0].image, 'https://thumb.mghcdn.com/cover.jpg')
 
-    apiStatus = 200
-    siteBlocked = true
+    apiStatus = 403
     await assert.rejects(source.getHomePageSections(() => {}), /Cloudflare bypass/)
+    delete global.App
+})
+
+test('access-key refresh replaces only the MangaHub token and preserves Cloudflare clearance', async () => {
+    const cookies = [{ name: 'mhub_access', value: 'old' }, { name: 'cf_clearance', value: 'keep' }]
+    const state = new Map([['mhub_key', 'old']])
+    global.App = {
+        createRequest: request => request,
+        createCookie: cookie => cookie,
+        createSourceStateManager: () => ({ retrieve: async key => state.get(key), store: async (key, value) => state.set(key, value) }),
+        createRequestManager: () => ({
+            getDefaultUserAgent: async () => 'Paperback test',
+            cookieStore: {
+                getAllCookies: () => cookies,
+                removeCookie: cookie => cookies.splice(cookies.indexOf(cookie), 1),
+                addCookie: cookie => cookies.push(cookie)
+            },
+            schedule: async request => {
+                assert.equal(request.url, 'https://mangahub.io/chapter/the-last-human/chapter-1?reloadKey=1')
+                assert.equal(request.headers.Cookie, 'mhub_access=old;')
+                return { status: 200, data: '', headers: { 'Set-Cookie': 'mhub_access=new; Path=/' } }
+            }
+        })
+    }
+
+    const bundlePath = path.join(__dirname, '..', 'bundles', '0.8', 'Mangahub', 'source.js')
+    const { Sources } = require(bundlePath)
+    const source = new Sources.Mangahub()
+    await source.refreshAPIKey()
+    assert.equal(await source.getMhubAccess(), 'new')
+    assert.equal(state.get('mhub_key'), 'new')
+    assert.ok(cookies.some(cookie => cookie.name === 'cf_clearance' && cookie.value === 'keep'))
+    assert.equal(cookies.filter(cookie => cookie.name === 'mhub_access').length, 1)
+    delete global.App
+})
+
+test('chapter GraphQL retries once with a refreshed access key', async () => {
+    const cookies = [{ name: 'mhub_access', value: 'old' }, { name: 'cf_clearance', value: 'keep' }]
+    const state = new Map([['mhub_key', 'old'], ['slug_series', 'series']])
+    let graphqlRequests = 0
+    let refreshRequests = 0
+    global.App = {
+        createRequest: request => request,
+        createCookie: cookie => cookie,
+        createChapterDetails: details => details,
+        createSourceStateManager: () => ({ retrieve: async key => state.get(key) ?? '', store: async (key, value) => state.set(key, value) }),
+        createRequestManager: () => ({
+            getDefaultUserAgent: async () => 'Paperback test',
+            cookieStore: {
+                getAllCookies: () => cookies,
+                removeCookie: cookie => cookies.splice(cookies.indexOf(cookie), 1),
+                addCookie: cookie => cookies.push(cookie)
+            },
+            schedule: async request => {
+                if (request.method === 'HEAD') return { status: 404, headers: {}, data: '' }
+                if (request.url.endsWith('/graphql')) {
+                    graphqlRequests++
+                    assert.equal(request.headers.Cookie, `mhub_access=${graphqlRequests === 1 ? 'old' : 'new'};`)
+                    return graphqlRequests === 1
+                        ? { status: 200, data: JSON.stringify({ errors: [{ message: 'API key expired' }] }), headers: {} }
+                        : { status: 200, data: JSON.stringify({ data: { chapter: { pages: JSON.stringify({ p: 'series/1/', i: ['1.jpg'] }) } } }), headers: {} }
+                }
+                if (request.url.includes('reloadKey=1')) {
+                    refreshRequests++
+                    return { status: 200, data: '', headers: { 'Set-Cookie': 'mhub_access=new; Path=/' } }
+                }
+                throw new Error(`Unexpected request: ${request.url}`)
+            }
+        })
+    }
+
+    const bundlePath = path.join(__dirname, '..', 'bundles', '0.8', 'Mangahub', 'source.js')
+    const { Sources } = require(bundlePath)
+    const source = new Sources.Mangahub()
+    const details = await source.getChapterDetails('series', '1')
+    assert.deepEqual(details.pages, ['https://imgx.mghcdn.com/series/1/1.jpg'])
+    assert.equal(graphqlRequests, 2)
+    assert.equal(refreshRequests, 1)
+    assert.ok(cookies.some(cookie => cookie.name === 'cf_clearance' && cookie.value === 'keep'))
     delete global.App
 })

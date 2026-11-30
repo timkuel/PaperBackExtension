@@ -1,5 +1,5 @@
 const CDN_ROOT = 'https://imgx.mghcdn.com'
-const SUFFIXES = ['.jpg', '.jpeg', '.png', '.webp', 'a.jpg', 'b.jpg', 'c.jpg', 'd.jpg']
+const SUFFIXES = ['.jpg', '.jpeg', '.png', '.webp', 'a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', '.avif']
 const PROBE_WINDOW = 8
 const MAX_PAGES = 1000
 

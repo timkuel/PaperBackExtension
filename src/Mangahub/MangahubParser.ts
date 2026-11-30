@@ -11,7 +11,6 @@ import {
 import { decode as decodeHTMLEntity } from 'html-entities'
 
 const MH_CDN_THUMBS_DOMAIN = 'https://thumb.mghcdn.com'
-const MH_DOMAIN = 'https://mangahub.io'
 
 export const parseMangaDetails = (data: any, mangaId: string): SourceManga => {
     const titles: string[] = []
@@ -162,55 +161,6 @@ export const parseHomeSections = (data: any, sectionCallback: (section: HomeSect
         section.section.items = mangaItemsArray
         sectionCallback(section.section)
     }
-}
-
-const readAttribute = (attributes: string, name: string): string => {
-    const pattern = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i')
-    const match = pattern.exec(attributes)
-    return match?.[1] ?? match?.[2] ?? match?.[3] ?? ''
-}
-
-export const parseHomeHtml = (html: string, sectionCallback: (section: HomeSection) => void): void => {
-    const mangaItems: PartialSourceManga[] = []
-    const seen = new Set<string>()
-    const anchorPattern = /<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi
-    let anchor: RegExpExecArray | null
-
-    while ((anchor = anchorPattern.exec(html)) !== null) {
-        const href = readAttribute(anchor[1] ?? '', 'href')
-        const mangaId = /(?:^|\/)manga\/([^/?#]+)/.exec(href)?.[1]
-        if (!mangaId || seen.has(mangaId)) continue
-
-        const imageAttributes = /<img\b([^>]*)>/i.exec(anchor[2] ?? '')?.[1] ?? ''
-        const title = (readAttribute(imageAttributes, 'alt') || readAttribute(anchor[1] ?? '', 'title') ||
-            (anchor[2] ?? '').replace(/<[^>]*>/g, '')).trim()
-        if (!title || /^#\d/.test(title)) continue
-
-        const imagePath = readAttribute(imageAttributes, 'data-src') || readAttribute(imageAttributes, 'src')
-        const image = imagePath.startsWith('//') ? `https:${imagePath}`
-            : /^https?:\/\//.test(imagePath) ? imagePath
-                : imagePath.startsWith('/') ? `${MH_DOMAIN}${imagePath}`
-                    : imagePath ? `${MH_CDN_THUMBS_DOMAIN}/${imagePath}` : '*'
-
-        seen.add(mangaId)
-        mangaItems.push(App.createPartialSourceManga({
-            image,
-            title: decodeHTMLEntity(title),
-            mangaId,
-            subtitle: ''
-        }))
-        if (mangaItems.length >= 30) break
-    }
-
-    if (!mangaItems.length) throw new Error('MangaHub homepage contains no manga entries')
-    const section = App.createHomeSection({
-        id: 'web_home',
-        title: 'MangaHub',
-        containsMoreItems: false,
-        type: HomeSectionType.singleRowNormal
-    })
-    section.items = mangaItems
-    sectionCallback(section)
 }
 
 export const parseViewMore = (homepageSectionId: string, data: any): PartialSourceManga[] => {

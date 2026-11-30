@@ -69,11 +69,25 @@ export const decryptChapterPages = (encoded: string, key: ChapterCryptoKey): str
 }
 
 export const parseChapterPages = (pagesJson: string): string[] => {
-    const payload = JSON.parse(pagesJson) as { p?: unknown, i?: unknown } | null
-    if (!payload || (payload.p != null && typeof payload.p !== 'string') || !Array.isArray(payload.i) || !payload.i.length ||
-        !payload.i.every(image => typeof image === 'string' && image.length > 0)) {
+    const payload = JSON.parse(pagesJson) as { p?: unknown, i?: unknown } | string[] | null
+    let images: unknown[]
+    let prefix = ''
+    if (payload && !Array.isArray(payload) && Array.isArray(payload.i)) {
+        if (payload.p != null && typeof payload.p !== 'string') throw new Error('MangaHub chapter has an invalid image prefix')
+        prefix = payload.p ?? ''
+        images = payload.i
+    } else if (Array.isArray(payload)) {
+        images = payload
+    } else if (payload && typeof payload === 'object') {
+        images = Object.values(payload)
+    } else {
+        images = []
+    }
+    if (!images.length || !images.every(image => typeof image === 'string' && image.length > 0)) {
         throw new Error('MangaHub chapter contains no valid pages')
     }
-    const prefix = payload.p ?? ''
-    return payload.i.map((image: string) => `https://imgx.mghcdn.com/${prefix}${image}`)
+    return (images as string[]).map(image => {
+        const path = `${prefix}${image}`
+        return /^https?:\/\//i.test(path) ? path : `https://imgx.mghcdn.com/${path.replace(/^\/+/, '')}`
+    })
 }

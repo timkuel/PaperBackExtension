@@ -43,4 +43,10 @@ test('rejects invalid encryption envelopes, base64, and page payloads', () => {
     assert.equal(parseEncryptedPagesEnvelope('enc:v1:a:b:c'), null)
     assert.throws(() => base64UrlToBytes('!'))
     assert.throws(() => parseChapterPages('{"p":"x/","i":[]}'), /no valid pages/)
+    assert.deepEqual(parseChapterPages('["https://example.com/1.jpg","series/2.jpg"]'), [
+        'https://example.com/1.jpg', 'https://imgx.mghcdn.com/series/2.jpg'
+    ])
+    assert.deepEqual(parseChapterPages('{"first":"1.png","second":"2.png"}'), [
+        'https://imgx.mghcdn.com/1.png', 'https://imgx.mghcdn.com/2.png'
+    ])
 })
